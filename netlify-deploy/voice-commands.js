@@ -28,6 +28,105 @@
     let isHelpOpen     = false;
     let panelCollapsed = false;
 
+    // Groq API
+    // Seçenek 2'ye geçince: GROQ_PROXY_URL = 'https://sizin-sunucunuz.com/api/chat' yapın
+    // GROQ_API_KEY boş bırakın, sunucu kendi key'ini kullanır
+    const GROQ_PROXY_URL = ''; // Proxy URL (boşsa direkt Groq kullanılır)
+    let GROQ_API_KEY = localStorage.getItem('voice-groq-key') || '';
+
+    const GROQ_SISTEM_PROMPT = `Sen bir ortodonti kliniğinin sesli form asistanısın. Türkçe doktor-hasta konuşmalarından aşağıdaki form alanlarını dolduruyorsun.
+
+ALANLAR:
+- mevcut-plak: Hastının şu an kullandığı şeffaf plak numarası (sayı, 1-60)
+- plak-gun: Bu plağı kaç gündür kullandığı (sayı, 1-14)
+- onceki-seans: Önceki seansta verilen son plak numarası (sayı)
+- verilecek-plak: Bu seansta verilecek plak adedi (sayı, genellikle 1-5)
+- plak-degisim: Değer SADECE "7 günde bir plak değişimi yapılıyor" veya "10 günde bir plak değişimi yapılıyor"
+- randevu: Değer SADECE "2 hafta sonra", "4 hafta sonra", "6 hafta sonra" veya "8 hafta sonra"
+- asistan: Kontrolü yapan asistan. Değer SADECE "Zeynep", "Lara", "Rabia" veya "Hilal"
+- ipr: IPR (dişler arası aşındırma) adet sayısı (sayı) veya "yok"
+
+KURAL: Sadece metinde açıkça belirtilen alanları doldur. Tahmin etme. Belirsizse boş bırak.
+DÜZELTME: "pardon", "aslında", "yanlış", "hayır" gibi düzeltme kelimeleri varsa sonraki doğru değeri al, önceki değer zaten üstune yazılacak.
+Sadece JSON array döndür, başka hiçbir şey yazma.
+Hiçbir alan yoksa döndür: []
+Prnek çıktı: [{"field":"mevcut-plak","value":5},{"field":"plak-gun","value":3}]`;
+
+    const ALAN_ETIKETLERI = {
+        'mevcut-plak':'Mevcut plak no','plak-gun':'Plak günü',
+        'onceki-seans':'Önceki seans son plak','verilecek-plak':'Verilecek plak'
+    };
+
+    async function groqAnaliz(text) {
+        const kullanProxy = !!GROQ_PROXY_URL;
+        if (!kullanProxy && !GROQ_API_KEY) return null;
+        try {
+            aiDurumGoster('⚡ Analiz...');
+            const url = kullanProxy
+                ? GROQ_PROXY_URL                              // Seçenek 2: kendi sunucunuz
+                : 'https://api.groq.com/openai/v1/chat/completions'; // Seçenek 1: direkt Groq
+            const headers = { 'Content-Type': 'application/json' };
+            if (!kullanProxy) headers['Authorization'] = 'Bearer ' + GROQ_API_KEY;
+            const res = await fetch(url, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({
+                    model: 'llama-3.3-70b-versatile',
+                    messages: [
+                        { role: 'system', content: GROQ_SISTEM_PROMPT },
+                        { role: 'user',   content: text }
+                    ],
+                    temperature: 0,
+                    max_tokens: 200
+                })
+            });
+            if (!res.ok) { console.warn('Groq HTTP hata:', res.status); aiDurumGoster(''); return null; }
+            const data = await res.json();
+            const content = (data.choices[0].message.content || '').trim();
+            const parsed = JSON.parse(content);
+            aiDurumGoster('');
+            return parsed;
+        } catch(e) {
+            console.warn('Groq analiz hatası:', e);
+            aiDurumGoster('');
+            return null;
+        }
+    }
+
+    function formUygula(sonuclar) {
+        if (!Array.isArray(sonuclar) || !sonuclar.length) return false;
+        let doldu = false;
+        for (const item of sonuclar) {
+            const { field, value } = item;
+            if (['mevcut-plak','plak-gun','onceki-seans','verilecek-plak'].includes(field)) {
+                const n = parseInt(value);
+                if (!isNaN(n) && formDoldur(field, n, ALAN_ETIKETLERI[field] || field)) doldu = true;
+            } else if (field === 'plak-degisim') {
+                const gun = String(value).includes('7') ? 7 : 10;
+                if (formDoldurDegisim(gun)) doldu = true;
+            } else if (field === 'randevu') {
+                const m = String(value).match(/(\d+)/);
+                if (m && formDoldurRandevu(parseInt(m[1]))) doldu = true;
+            } else if (field === 'asistan') {
+                if (formDoldurAsistan(value)) doldu = true;
+            } else if (field === 'ipr') {
+                if (value === 'yok') {
+                    const btn = document.getElementById('ipr-yok-btn');
+                    if (btn) { btn.click(); kaydetGecmis('ipr','Yok','IPR: Yok'); doldu = true; }
+                } else {
+                    const n = parseInt(value);
+                    if (!isNaN(n) && iprGir(n)) { kaydetGecmis('ipr',n,'IPR: '+n+' adet'); doldu = true; }
+                }
+            }
+        }
+        return doldu;
+    }
+
+    function aiDurumGoster(mesaj) {
+        const el = document.getElementById('voice-ai-status');
+        if (el) el.textContent = mesaj;
+    }
+
     const NUM_WORDS = {
         'sifir':0,'bir':1,'iki':2,'uc':3,'dort':4,'bes':5,'alti':6,'yedi':7,'sekiz':8,'dokuz':9,
         'on':10,'on bir':11,'on iki':12,'on uc':13,'on dort':14,'on bes':15,'on alti':16,
@@ -58,6 +157,17 @@
 
     function normalize(t) {
         return (t || '').toLowerCase().replace(/[.,!?;:()'"""]/g,'').replace(/\s+/g,' ').trim();
+    }
+
+    // "pardon", "aslında", "hayır", "yanlış" gibi düzeltme öneklerini soy
+    const DUZELTME_ONEKLERI = /^(pardon|aslında|yani|hayır|yanlış|hata yapım|düzelteyim|değill|tamam degıl|dur|bekle)\s+/;
+    function duzeltmeSoy(text) {
+        return text.replace(DUZELTME_ONEKLERI, '');
+    }
+
+    // "beşinci" → "beş", "yedinci" → "yedi" vb. sıralama eklerini soy
+    function siralamaSoy(text) {
+        return text.replace(/([a-zçğıöşü]+?)(inci|incı|uncu|üncü|nci|ncı|ncu|ncü)\b/g, '$1');
     }
 
     function sayiyaDonustur(text) {
@@ -94,9 +204,14 @@
     }
 
     function secenekTikla(question, value) {
-        const btn = document.querySelector('.option-btn[data-question="'+question+'"][data-value="'+value+'"]');
-        if (!btn) return false;
-        btn.click();
+        const hedef = document.querySelector('.option-btn[data-question="'+question+'"][data-value="'+value+'"]');
+        if (!hedef) return false;
+        // Zaten seçiliyse toggle yapar — önce seçimi kaldır, sonra seç
+        if (hedef.classList.contains('selected')) return true; // zaten doğru seçili, bir şey yapma
+        // Başka bir seçenek seçiliyse önce onu kaldır (toggle'a düşmemek için)
+        const eskiSecim = document.querySelector('.option-btn[data-question="'+question+'"].selected');
+        if (eskiSecim) eskiSecim.classList.remove('selected');
+        hedef.click();
         return true;
     }
 
@@ -143,16 +258,21 @@
     function dogrudan(text) {
         const n = normalize(text);
         const nd = sayiyaDonustur(n);
+        // Sıralama ekli versiyon: "beşinci plağımın yedinci günündeyim"
+        const ns = sayiyaDonustur(siralamaSoy(n));
         let m;
 
-        // "3. plağın 5. günündeyiz" veya "7 plan 6" (ses tanıma hatası) → hem plak hem gün tek cümlede
-        m = nd.match(/(\d+)\s*\.?\s*(pla[ğg][iı]n[iı]?n?|plan[iı]?n?|plana|planın)\s*(\d+)\s*\.?\s*(g[uü]n[uü](ndeyiz|nde|ndeydik|ndey[iı]z|nday[iı]z|ndayiz)?)?/);
-        if (m && m[3]) {
-            formDoldur('mevcut-plak', parseInt(m[1]), 'Mevcut plak no');
-            formDoldur('plak-gun',    parseInt(m[3]), 'Plak günü');
-            return true;
+        // "3. plağın 5. günündeyiz" / "beşinci plağımın yedinci günündeyim" / "7 plan 6"
+        // Önce sıralama eki soyulmuş versiyonu dene, sonra normal
+        for (const src of [ns, nd]) {
+            m = src.match(/(\d+)\s*\.?\s*(pla[ğg][iı][mn][iı]?n?|pla[ğg][iı]n[iı]?n?|plan[iı]?n?|plana|plan\u0131n)\s*(\d+)\s*\.?\s*(g[uü]n[uü](ndeyim|ndeyiz|nde|ndeydik|ndey[iı]z|nday[iı]z|ndayiz|m)?)?/);
+            if (m && m[3]) {
+                formDoldur('mevcut-plak', parseInt(m[1]), 'Mevcut plak no');
+                formDoldur('plak-gun',    parseInt(m[3]), 'Plak günü');
+                return true;
+            }
         }
-        // "7 plan 6" formatı: sayı + plan/plans + sayı (gün kelimesi olmadan)
+        // "7 plan 6" formatı: sayı + plan + sayı (gün kelimesi olmadan)
         m = nd.match(/(\d+)\s*\.?\s*plan\s*(\d+)/);
         if (m) {
             formDoldur('mevcut-plak', parseInt(m[1]), 'Mevcut plak no');
@@ -260,6 +380,9 @@
     }
 
     function kaydetGecmis(field, value, label) {
+        // Aynı alan için eski kayıt varsa üstune yaz, yoksa başa ekle
+        const mevcutIdx = fillHistory.findIndex(h => h.field === field);
+        if (mevcutIdx !== -1) fillHistory.splice(mevcutIdx, 1);
         fillHistory.unshift({ field, value, label });
         if (fillHistory.length > MAX_HISTORY) fillHistory.pop();
         updateHistoryDisplay();
@@ -274,30 +397,41 @@
         setTimeout(()=>{ el.style.transition='background 1s ease'; el.style.background=''; }, 1800);
     }
 
-    function segmentiIsle(text, isFinal) {
+    async function segmentiIsle(text, isFinal) {
         updateCanliTranscript(text, isFinal);
         if (!isFinal) return;
-        const n = normalize(text);
+        // — Groq AI aktifse önce ona gönder —
+        if (GROQ_API_KEY) {
+            const sonuclar = await groqAnaliz(text);
+            if (sonuclar && sonuclar.length > 0) { formUygula(sonuclar); clearContext(); }
+            return; // Groq aktif: boş dönse de regex’e geçme
+        }
+
+        // — Regex fallback —
+        // Düzeltme önekini ("pardon", "aslında" vb.) soyarak işle
+        const temizText = duzeltmeSoy(normalize(text));
+        const temizFarkliysa = temizText !== normalize(text);
+        const islenenText = temizFarkliysa ? temizText : text;
 
         // Çift bağlam aktifken doğrudan() atla → ilk sayı=plak, ikinci sayı=gün kuralı
         if (activeContext && activeContext.field === 'plak-ve-gun') {
-            if (baglamCevapCikarCift(n)) { clearContext(); }
+            if (baglamCevapCikarCift(temizText)) { clearContext(); }
             return;
         }
 
-        if (dogrudan(text)) { clearContext(); return; }
+        if (dogrudan(islenenText)) { clearContext(); return; }
 
-        const soru = soruTespitEt(n);
+        const soru = soruTespitEt(temizText);
         if (soru) {
             setBaglamContext(soru);
             if (soru.field !== 'plak-ve-gun') {
-                if (baglamCevapCikar(n, soru.field)) clearContext();
+                if (baglamCevapCikar(temizText, soru.field)) clearContext();
             }
             return;
         }
 
         if (activeContext) {
-            if (baglamCevapCikar(n, activeContext.field)) clearContext();
+            if (baglamCevapCikar(temizText, activeContext.field)) clearContext();
         }
     }
 
@@ -533,7 +667,9 @@
                 <div id="voice-history"></div>
                 <div id="voice-bottom-row">
                     <button class="vbtn" id="voice-help-open-btn">? Komut Rehberi</button>
+                    <button class="vbtn" id="voice-settings-btn">⚙️ Groq API</button>
                     <button class="vbtn geri" id="voice-undo-btn" style="display:none;">↩ Geri Al</button>
+                    <span id="voice-ai-status" style="font-size:11px;color:#ff9800;font-weight:600;"></span>
                     <span id="voice-browser-hint">Chrome / Edge onerilir</span>
                 </div>
             </div>
@@ -560,6 +696,50 @@
         header.addEventListener('click', togglePanel);
         document.getElementById('voice-help-open-btn').addEventListener('click',(e)=>{e.stopPropagation();yardimGoster();});
         document.getElementById('voice-undo-btn').addEventListener('click',(e)=>{e.stopPropagation();geriAl();});
+        document.getElementById('voice-settings-btn').addEventListener('click',(e)=>{e.stopPropagation();ayarlarGoster();});
+        // API key aktifse butonu vurgula
+        if (GROQ_API_KEY) document.getElementById('voice-settings-btn').style.background = '#e91e63';
+        if (GROQ_API_KEY) document.getElementById('voice-settings-btn').style.color = 'white';
+    }
+
+    function ayarlarGoster() {
+        const overlay = document.createElement('div');
+        overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.65);z-index:999999;display:flex;align-items:center;justify-content:center;';
+        overlay.innerHTML = `
+        <div style="background:var(--bg-card,#fff);border-radius:18px;padding:26px;max-width:440px;width:93%;box-shadow:0 8px 48px rgba(0,0,0,0.35);color:var(--text-primary,#212121);">
+            <h3 style="margin:0 0 14px;font-size:17px;color:#e91e63;">⚡ Groq AI Entegrasyonu</h3>
+            <div style="background:#fff3e0;border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:12px;color:#e65100;line-height:1.7;">
+                🔑 <strong>API anahtarı almak için:</strong><br>
+                <a href="https://console.groq.com" target="_blank" style="color:#e91e63;">console.groq.com</a> → Ücretsiz kayıt → API Keys → Create Key<br>
+                API anahtarı girilince yapay zeka tüm cümleleri otomatik anlar.
+            </div>
+            <label style="font-size:13px;font-weight:600;">Groq API Anahtarı:</label><br>
+            <input id="groq-key-input" type="password" placeholder="gsk_..." value="${GROQ_API_KEY}"
+                style="width:100%;margin:8px 0 16px;padding:10px 12px;border:1.5px solid #e91e63;border-radius:8px;font-size:13px;box-sizing:border-box;">
+            <div style="display:flex;gap:10px;">
+                <button id="groq-save-btn" style="flex:1;padding:11px;background:#e91e63;color:white;border:none;border-radius:8px;font-weight:700;font-size:14px;cursor:pointer;">Kaydet</button>
+                <button id="groq-clear-btn" style="padding:11px 16px;background:#f5f5f5;border:1.5px solid #ccc;border-radius:8px;font-size:13px;cursor:pointer;">Temizle</button>
+                <button id="groq-cancel-btn" style="padding:11px 16px;background:#f5f5f5;border:1.5px solid #ccc;border-radius:8px;font-size:13px;cursor:pointer;">Kapat</button>
+            </div>
+        </div>`;
+        document.body.appendChild(overlay);
+        document.getElementById('groq-save-btn').addEventListener('click', () => {
+            const key = document.getElementById('groq-key-input').value.trim();
+            GROQ_API_KEY = key;
+            localStorage.setItem('voice-groq-key', key);
+            const btn = document.getElementById('voice-settings-btn');
+            if (key) { btn.style.background='#e91e63'; btn.style.color='white'; }
+            else     { btn.style.background=''; btn.style.color=''; }
+            overlay.remove();
+        });
+        document.getElementById('groq-clear-btn').addEventListener('click', () => {
+            GROQ_API_KEY = ''; localStorage.removeItem('voice-groq-key');
+            document.getElementById('groq-key-input').value = '';
+            document.getElementById('voice-settings-btn').style.background='';
+            document.getElementById('voice-settings-btn').style.color='';
+        });
+        document.getElementById('groq-cancel-btn').addEventListener('click', () => overlay.remove());
+        overlay.addEventListener('click', (e) => { if(e.target===overlay) overlay.remove(); });
 
         document.body.style.paddingBottom = '155px';
     }
